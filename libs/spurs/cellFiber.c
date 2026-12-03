@@ -30,9 +30,9 @@
 #include <windows.h>
 #else
 #include <pthread.h>
-#include <ucontext.h>
+#include "../../runtime/platform/host_context.h"
 
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !defined(PS3_HOST_CONTEXT_ASM)
 /* getcontext() points uc_mcontext at ucontext_t's own __mcontext_data member and writes uc_mcsize (816) bytes there.
  * That member is declared only when _XOPEN_SOURCE was defined before <sys/_types/_ucontext.h> was first pulled in;
  * without it the struct is the 64-byte header alone and every getcontext, swapcontext and makecontext writes 752

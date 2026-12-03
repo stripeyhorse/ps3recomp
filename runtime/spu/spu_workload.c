@@ -5,6 +5,9 @@
  * it with the SPURS task ABI. cellSpurs's AddWorkload/CreateTask call
  * spu_workload_dispatch(); the registry is populated by the title's lifted set.
  */
+#if defined(__APPLE__)
+#  include <TargetConditionals.h>
+#endif
 #include "spu_workload.h"
 #include "spu_lifted_job.h"   /* spu_run_lifted_job */
 #include "../ps3_log.h"      /* ps3_log_verbose */
@@ -1691,7 +1694,12 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     int prc = EINVAL;
-    if (pthread_attr_setstacksize(&attr, 256u << 20) == 0)
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    const size_t stack = 16u << 20;   /* address space is scarce there (sys_ppu_thread.c) */
+#else
+    const size_t stack = 256u << 20;
+#endif
+    if (pthread_attr_setstacksize(&attr, stack) == 0)
         prc = pthread_create(&th, &attr, spu_async_thread, j);
     pthread_attr_destroy(&attr);
     /* A host that will not reserve that much still gets the thread, on the

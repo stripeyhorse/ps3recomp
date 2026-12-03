@@ -36,7 +36,16 @@ static PPU_TLS int     s_exit_armed = 0;
 /* Host stack reserved per guest thread, for pthread_attr_setstacksize. The
  * same 256 MB the Win32 branch hands _beginthreadex a few hundred lines
  * down; keep the two in step so a stack-depth bug reproduces on both. */
-#define PPU_HOST_STACK_BYTES  (256u * 1024u * 1024u)
+#if defined(__APPLE__)
+#  include <TargetConditionals.h>
+#endif
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+/* An iPhone process gets far less address space than a Mac's, and the guest
+ * arena already takes 4 GB of it. */
+#  define PPU_HOST_STACK_BYTES  (32u * 1024u * 1024u)
+#else
+#  define PPU_HOST_STACK_BYTES  (256u * 1024u * 1024u)
+#endif
 
 #ifdef _WIN32
 #include <process.h>   /* _beginthreadex: CRT-aware thread creation (raw CreateThread

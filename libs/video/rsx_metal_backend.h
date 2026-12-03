@@ -88,6 +88,13 @@ void rsx_metal_backend_note_guest_frame(void);
  * off), headless. Any thread. */
 int rsx_metal_backend_refresh_phase(double* since_shown_s, double* refresh_s);
 
+/* iOS: the app owns the view. Without a layer set before init the backend renders offscreen. `layer` is a
+ * CAMetalLayer*; the size is the view's in pixels. While in the background the presenting thread waits. Any thread. */
+void   rsx_metal_backend_ios_set_layer(void* layer);
+void   rsx_metal_backend_ios_set_size(u32 width_px, u32 height_px);
+void   rsx_metal_backend_ios_set_background(int background);
+double rsx_metal_backend_ios_fps(void);
+
 /* --- test hooks ---------------------------------------------------------- */
 
 /* The clear colour most recently set via NV4097_SET_COLOR_CLEAR_VALUE, in the

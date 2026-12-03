@@ -71,7 +71,9 @@
 #include <unistd.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
-#include <servers/bootstrap.h>
+#if !TARGET_OS_IPHONE
+#  include <servers/bootstrap.h>
+#endif
 #include <IOSurface/IOSurfaceRef.h>
 #include "rsx_host_surface.h"
 #include "rsx_commands.h"
@@ -82,6 +84,7 @@
 #include "rsx_fp_decompiler.h"
 #include "rsx_shader_msl.h"
 #include "rsx_texture_layout.h"
+#include "rsx_bc_decode.h"
 #include "../../include/ps3emu/ps3_ftrace.h"   /* PS3_FTRACE: encode / GPU wait / readback spans */
 /* SMAA (PS3_AA=smaa): its shaders and lookup textures, MIT, third_party/smaa. */
 #include "../../third_party/smaa/smaa_msl.h"
@@ -99,7 +102,9 @@ static id<MTLCommandQueue> s_queue;
 static CAMetalLayer*       s_layer;      /* windowed only   */
 static id<MTLTexture>      s_offscreen;  /* headless only   */
 static id<MTLTexture>      s_depth;      /* depth + stencil, both surfaces  */
+#if !TARGET_OS_IPHONE
 static NSWindow*           s_window;
+#endif
 static int                 s_headless;
 static int                 s_stretch;     /* present into the whole window */
 static atomic_int          s_closed;
@@ -377,7 +382,82 @@ static void fps_start(void)
 
 #else
 static void fps_track_drawable(id<CAMetalDrawable> drawable) { (void)drawable; }
-void rsx_metal_backend_note_guest_frame(void) {}
+static void ios_note_guest_frame(void);
+void rsx_metal_backend_note_guest_frame(void) { ios_note_guest_frame(); }
+#endif
+
+/* V-Sync cannot be turned off on iOS. */
+static int layer_vsync(void)
+{
+#if TARGET_OS_IPHONE
+    return s_layer != nil;
+#else
+    return s_layer && s_layer.displaySyncEnabled;
+#endif
+}
+
+#if TARGET_OS_IPHONE
+/* The app owns the view: it hands over the layer before init and the view's
+ * pixel size whenever that changes (rotation, an iPhone Duo folding). */
+static CAMetalLayer* s_ios_layer;
+
+void rsx_metal_backend_ios_set_layer(void* layer)
+{
+    s_ios_layer = (__bridge CAMetalLayer*)layer;
+}
+
+void rsx_metal_backend_ios_set_size(u32 width_px, u32 height_px)
+{
+    atomic_store_explicit(&s_win_px, ((u64)width_px << 32) | height_px, memory_order_relaxed);
+}
+
+/* iOS refuses GPU work from the background and drops the command buffer, so
+ * presenting stops there. The thread that presents waits here, and with it
+ * the guest, whose next flip needs it. */
+static pthread_mutex_t s_ios_gate = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  s_ios_gate_cv = PTHREAD_COND_INITIALIZER;
+static int             s_ios_background;
+
+void rsx_metal_backend_ios_set_background(int background)
+{
+    pthread_mutex_lock(&s_ios_gate);
+    s_ios_background = background;
+    pthread_cond_broadcast(&s_ios_gate_cv);
+    pthread_mutex_unlock(&s_ios_gate);
+}
+
+static void ios_wait_foreground(void)
+{
+    pthread_mutex_lock(&s_ios_gate);
+    while (s_ios_background) pthread_cond_wait(&s_ios_gate_cv, &s_ios_gate);
+    pthread_mutex_unlock(&s_ios_gate);
+}
+
+/* PS3RECOMP_METAL_FPS=1: frames shown per second, on stderr and for the app. */
+static atomic_uint s_ios_shown, s_ios_guest;
+static _Atomic(double) s_ios_fps;
+
+double rsx_metal_backend_ios_fps(void) { return atomic_load(&s_ios_fps); }
+
+static void ios_note_guest_frame(void) { atomic_fetch_add_explicit(&s_ios_guest, 1u, memory_order_relaxed); }
+
+static void ios_count_present(void)
+{
+    static CFTimeInterval since;
+    static unsigned guest_then;
+    atomic_fetch_add_explicit(&s_ios_shown, 1u, memory_order_relaxed);
+    const CFTimeInterval now = CACurrentMediaTime();
+    if (since == 0) since = now;
+    if (now - since < 1.0) return;
+    const unsigned shown = atomic_exchange(&s_ios_shown, 0u), guest = atomic_load(&s_ios_guest);
+    atomic_store(&s_ios_fps, shown / (now - since));
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("PS3RECOMP_METAL_FPS"); on = e && *e == '1'; }
+    if (on) fprintf(stderr, "[RSX FPS] presented=%.1f guest=%.1f\n", shown / (now - since),
+                    (guest - guest_then) / (now - since));
+    guest_then = guest;
+    since = now;
+}
 #endif
 
 /* A slow drawable acquisition stalls the same thread that drains RSX.
@@ -396,6 +476,9 @@ static id<CAMetalDrawable> acquire_drawable(CAMetalLayer *layer)
                     elapsed_ms, drawable != nil);
         return drawable;
     }
+#else
+    ios_wait_foreground();
+    ios_count_present();
 #endif
     return [layer nextDrawable];
 }
@@ -1494,6 +1577,23 @@ static int create_window(const char* title)
 }
 #endif
 
+#if TARGET_OS_IPHONE
+void rsx_metal_backend_export_window_state(void) {}
+
+static int create_ios_layer(void)
+{
+    const char* aspect = getenv("PS3RECOMP_ASPECT");
+    s_stretch = aspect && !strcmp(aspect, "stretch");
+    s_layer = s_ios_layer;
+    s_layer.device          = s_dev;
+    s_layer.pixelFormat     = MTLPixelFormatBGRA8Unorm;
+    s_layer.framebufferOnly = YES;
+    s_layer.opaque          = YES;
+    s_layer.maximumDrawableCount = 3;
+    return 0;
+}
+#endif
+
 static int create_placeholders(void)
 {
     MTLTextureDescriptor* td =
@@ -1631,12 +1731,12 @@ static MTLCompileOptions* guest_compile_options(void)
     /* Honour the [[invariant]] the translator puts on a vertex program's
      * position (rsx_shader_msl.cpp): depth-EQUAL multipass needs every
      * program to compute it identically. */
-    if (@available(macOS 11.0, *)) o.preserveInvariance = YES;
+    if (@available(macOS 11.0, iOS 14.0, *)) o.preserveInvariance = YES;
     /* IEEE comparisons. The decompilers flush a NaN result to zero with
      * `x == x`, and the alpha test compares with isunordered; Metal's default
      * fast math is free to fold both away. */
 #if defined(MAC_OS_VERSION_15_0) && MAC_OS_X_VERSION_MAX_ALLOWED >= MAC_OS_VERSION_15_0
-    if (@available(macOS 15.0, *)) {
+    if (@available(macOS 15.0, iOS 18.0, *)) {
         o.mathMode = MTLMathModeSafe;
         return o;
     }
@@ -1896,6 +1996,33 @@ static int guest_programs_for(const rsx_state* st, MtlDraw* d)
 
 /* ---- guest textures ------------------------------------------------------ */
 
+static int s_bc_decode;   /* the GPU has no BC formats: textures are expanded to RGBA8 */
+
+/* 1..3 for a BC format that has to be expanded, else 0. */
+static int bc_expand(MTLPixelFormat f)
+{
+    if (!s_bc_decode) return 0;
+    return f == MTLPixelFormatBC1_RGBA ? 1 : f == MTLPixelFormatBC2_RGBA ? 2
+         : f == MTLPixelFormatBC3_RGBA ? 3 : 0;
+}
+
+/* replaceRegion for one slice of a texture whose guest format may need expanding. */
+static void tex_replace(id<MTLTexture> t, int bc, u32 mip, u32 slice, u32 z, u32 w, u32 h,
+                        const void* src, u32 row_bytes, u32 image_bytes)
+{
+    u8* rgba = NULL;
+    if (bc) {
+        rgba = (u8*)malloc((size_t)w * h * 4u);
+        if (!rgba) return;
+        rsx_bc_decode(rgba, (const u8*)src, row_bytes, w, h, bc);
+        src = rgba; row_bytes = w * 4u;
+        if (image_bytes) image_bytes = row_bytes * h;
+    }
+    [t replaceRegion:MTLRegionMake3D(0, 0, z, w, h, 1) mipmapLevel:mip slice:slice
+           withBytes:src bytesPerRow:row_bytes bytesPerImage:image_bytes];
+    free(rgba);
+}
+
 static MTLPixelFormat texfmt_to_metal(rsx_texfmt f)
 {
     switch (f) {
@@ -2024,7 +2151,9 @@ static id<MTLTexture> upload_texture(const u8* src, u32 w, u32 h, u32 fmt,
 
     MTLTextureDescriptor* td = [MTLTextureDescriptor new];
     td.textureType       = cube ? MTLTextureTypeCube : MTLTextureType2D;
-    td.pixelFormat       = texfmt_to_metal(lv[0].tl.fmt);
+    const MTLPixelFormat pf = texfmt_to_metal(lv[0].tl.fmt);
+    const int bc = bc_expand(pf);
+    td.pixelFormat       = bc ? MTLPixelFormatRGBA8Unorm : pf;
     td.width             = w;
     td.height            = h;
     td.mipmapLevelCount  = nlv;
@@ -2051,12 +2180,7 @@ static id<MTLTexture> upload_texture(const u8* src, u32 w, u32 h, u32 fmt,
                                face + lv[m].offset, lv[m].w, lv[m].h, tl,
                                rsx_texture_argb_is_rgba());
             /* bytesPerImage is for 3D textures only; a cube face is a slice. */
-            [tex replaceRegion:MTLRegionMake2D(0, 0, lv[m].w, lv[m].h)
-                   mipmapLevel:m
-                         slice:f
-                     withBytes:s_tex_staging
-                   bytesPerRow:tl->dst_row_bytes
-                 bytesPerImage:0];
+            tex_replace(tex, bc, m, f, 0, lv[m].w, lv[m].h, s_tex_staging, tl->dst_row_bytes, 0);
         }
     }
     return tex;
@@ -3296,7 +3420,9 @@ static void eng_post_options(void)
         s_eng_post_scale = next.post_scale_percent >= 50 && next.post_scale_percent <= 200
             ? next.post_scale_percent : 100;
         s_stretch = next.stretch != 0;
+#if !TARGET_OS_IPHONE
         if (s_layer) s_layer.displaySyncEnabled = next.vsync != 0;
+#endif
         changed = 1;
     }
     static int logged;
@@ -3306,7 +3432,7 @@ static void eng_post_options(void)
         fprintf(stderr, "[RSX metal] present: AA %s, sharpen %.2f, vibrance %.2f, contrast %.2f, post scale %u%%, aspect %s, vsync %s\n",
                 s_eng_fxaa ? "FXAA" : s_eng_smaa ? "SMAA" : "off", (double)s_eng_sharpen,
                 (double)s_eng_vibrance, (double)s_eng_contrast, s_eng_post_scale,
-                s_stretch ? "stretch" : "fit", s_layer && s_layer.displaySyncEnabled ? "on" : "off");
+                s_stretch ? "stretch" : "fit", layer_vsync() ? "on" : "off");
     logged = 1;
 }
 
@@ -3523,6 +3649,7 @@ static const char* kEngDepthColorMSL =
 static float s_res_scale = 1.0f;
 static int   s_res_scaled;                 /* s_res_scale != 1 */
 /* A scaled target's guest size (0 for every other object), for the readbacks. */
+static u8    s_eng_obj_bc[ENG_MAX_OBJECTS];   /* bc_expand() of the format asked for */
 static u32   s_eng_obj_gw[ENG_MAX_OBJECTS], s_eng_obj_gh[ENG_MAX_OBJECTS];
 static id<MTLTexture> s_eng_fb_depth;      /* zeta for a draw that names none, at the scaled canvas */
 
@@ -3570,6 +3697,7 @@ static u32 eng_obj_add(id<MTLTexture> t)
         slot = s_eng_obj_count++;
     }
     s_eng_obj[slot] = t;
+    s_eng_obj_bc[slot] = 0;
     if (s_res_scaled) s_eng_obj_gw[slot] = s_eng_obj_gh[slot] = 0;
     return slot + 1;
 }
@@ -3852,7 +3980,9 @@ static u32 eng_texture_create(void* user, rsx_be_format fmt, u32 w, u32 h,
     if (!s_dev || !w || !h) return 0;
     MTLTextureDescriptor* td = [MTLTextureDescriptor new];
     td.textureType      = (faces == 6) ? MTLTextureTypeCube : MTLTextureType2D;
-    td.pixelFormat      = eng_pixel_format(fmt);
+    const MTLPixelFormat pf = eng_pixel_format(fmt);
+    const int bc = bc_expand(pf);
+    td.pixelFormat      = bc ? MTLPixelFormatRGBA8Unorm : pf;
     td.width            = w;
     td.height           = h;
     td.mipmapLevelCount = mips ? mips : 1;
@@ -3864,7 +3994,9 @@ static u32 eng_texture_create(void* user, rsx_be_format fmt, u32 w, u32 h,
     td.swizzle = MTLTextureSwizzleChannelsMake(
         swizzle_sel(sel[1]), swizzle_sel(sel[2]),
         swizzle_sel(sel[3]), swizzle_sel(sel[0]));
-    return eng_obj_add([s_dev newTextureWithDescriptor:td]);
+    const u32 handle = eng_obj_add([s_dev newTextureWithDescriptor:td]);
+    if (handle) s_eng_obj_bc[handle - 1] = (u8)bc;
+    return handle;
 }
 
 static void eng_texture_upload(void* user, u32 handle, u32 face, u32 mip,
@@ -3874,12 +4006,7 @@ static void eng_texture_upload(void* user, u32 handle, u32 face, u32 mip,
     (void)user; (void)rows;
     id<MTLTexture> t = eng_obj(handle);
     if (!t || !src || !row_bytes) return;
-    [t replaceRegion:MTLRegionMake2D(0, 0, w, h)
-         mipmapLevel:mip
-               slice:face
-           withBytes:src
-         bytesPerRow:row_bytes
-       bytesPerImage:0];
+    tex_replace(t, s_eng_obj_bc[handle - 1], mip, face, 0, w, h, src, row_bytes, 0);
 }
 
 /* 3D textures: one MTLTextureType3D of `depth` slices, uploaded a slice at a
@@ -3891,7 +4018,9 @@ static u32 eng_texture_create_3d(void* user, rsx_be_format fmt, u32 w, u32 h,
     if (!s_dev || !w || !h || !depth) return 0;
     MTLTextureDescriptor* td = [MTLTextureDescriptor new];
     td.textureType      = MTLTextureType3D;
-    td.pixelFormat      = eng_pixel_format(fmt);
+    const MTLPixelFormat pf = eng_pixel_format(fmt);
+    const int bc = bc_expand(pf);
+    td.pixelFormat      = bc ? MTLPixelFormatRGBA8Unorm : pf;
     td.width            = w;
     td.height           = h;
     td.depth            = depth;
@@ -3902,7 +4031,9 @@ static u32 eng_texture_create_3d(void* user, rsx_be_format fmt, u32 w, u32 h,
     td.swizzle = MTLTextureSwizzleChannelsMake(
         swizzle_sel(sel[1]), swizzle_sel(sel[2]),
         swizzle_sel(sel[3]), swizzle_sel(sel[0]));
-    return eng_obj_add([s_dev newTextureWithDescriptor:td]);
+    const u32 handle = eng_obj_add([s_dev newTextureWithDescriptor:td]);
+    if (handle) s_eng_obj_bc[handle - 1] = (u8)bc;
+    return handle;
 }
 
 static void eng_texture_upload_3d(void* user, u32 handle, u32 z, u32 mip,
@@ -3916,12 +4047,7 @@ static void eng_texture_upload_3d(void* user, u32 handle, u32 z, u32 mip,
     const int bc = pf == MTLPixelFormatBC1_RGBA || pf == MTLPixelFormatBC2_RGBA ||
                    pf == MTLPixelFormatBC3_RGBA;
     const u32 rows = bc ? (h + 3u) / 4u : h;
-    [t replaceRegion:MTLRegionMake3D(0, 0, z, w, h, 1)
-         mipmapLevel:mip
-               slice:0
-           withBytes:src
-         bytesPerRow:row_bytes
-       bytesPerImage:(NSUInteger)row_bytes * rows];
+    tex_replace(t, s_eng_obj_bc[handle - 1], mip, 0, z, w, h, src, row_bytes, row_bytes * rows);
 }
 
 static u32 eng_color_target_create(void* user, rsx_be_format fmt, u32 w, u32 h,
@@ -4208,8 +4334,11 @@ static void arch_open(void)
     s_arch_read = nil; s_arch_descs = nil; s_arch_dir = nil;
     s_arch_hits = s_arch_compiles = 0;
     s_arch_hit_ms = s_arch_compile_ms = 0.0;
+#if TARGET_OS_SIMULATOR
+    return;   /* Metal asserts when the Simulator saves an archive */
+#endif
     if (!dir || !*dir || !s_guest_shaders) return;
-    if (@available(macOS 11.0, *)) {
+    if (@available(macOS 11.0, iOS 14.0, *)) {
         s_arch_dir = [NSString stringWithUTF8String:dir];
         s_arch_descs = [NSMutableArray array];
         NSString* path = [s_arch_dir stringByAppendingPathComponent:@"pipelines.metalarchive"];
@@ -4246,7 +4375,7 @@ static id<MTLRenderPipelineState> eng_new_pso(MTLRenderPipelineDescriptor* pd, N
     const int preparing = s_arch_descs && rsx_draw_engine_preparing_shaders();
     const double t = arch_now_ms();
     id<MTLRenderPipelineState> pso = nil;
-    if (@available(macOS 11.0, *)) {
+    if (@available(macOS 11.0, iOS 14.0, *)) {
         if (s_arch_read) {
             pd.binaryArchives = @[ s_arch_read ];
             pso = [s_dev newRenderPipelineStateWithDescriptor:pd
@@ -4281,7 +4410,7 @@ static void arch_commit(void)
                     " %u compiled in %.0f ms\n",
             s_arch_hits, s_arch_hit_ms, s_arch_compiles, s_arch_compile_ms);
     if (!descs.count || (s_arch_read && !s_arch_compiles)) return;
-    if (@available(macOS 11.0, *)) {
+    if (@available(macOS 11.0, iOS 14.0, *)) {
         id<MTLDevice> dev = s_dev;
         NSString* dir = s_arch_dir;
         NSString* made = arch_fingerprint();
@@ -5553,7 +5682,7 @@ static id<MTLTexture> eng_metalfx(id<MTLCommandBuffer> cb, id<MTLTexture> src,
                                   NSUInteger ow, NSUInteger oh)
 {
 #if ENG_HAVE_METALFX
-    if (@available(macOS 13.0, *)) {
+    if (@available(macOS 13.0, iOS 16.0, *)) {
         const MTLPixelFormat fmt = [src pixelFormat];
         id<MTLFXSpatialScaler> sc = (id<MTLFXSpatialScaler>)s_eng_fx_scaler;
         if (!sc || [sc inputWidth] != [src width] || [sc inputHeight] != [src height] ||
@@ -6043,6 +6172,8 @@ int rsx_metal_backend_init(u32 width, u32 height, const char* title)
             fprintf(stderr, "[RSX metal] no Metal device available\n");
             return -1;
         }
+        if (@available(macOS 11.0, iOS 16.4, *))
+            s_bc_decode = ![s_dev supportsBCTextureCompression];
         s_queue = [s_dev newCommandQueue];
         if (!s_queue) {
             fprintf(stderr, "[RSX metal] could not create command queue\n");
@@ -6051,8 +6182,8 @@ int rsx_metal_backend_init(u32 width, u32 height, const char* title)
 
         int rc;
 #if TARGET_OS_IPHONE
-        s_headless = 1;
-        rc = create_offscreen();
+        if (!s_ios_layer) s_headless = 1;
+        rc = s_headless ? create_offscreen() : create_ios_layer();
 #else
         /* Under a launcher (tools/host_window) the window is the launcher's.
          * Without an answer from it the run is not lost: it opens a window of

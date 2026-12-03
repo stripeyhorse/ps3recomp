@@ -221,12 +221,21 @@ if(APPLE)
         "-framework Metal"
         "-framework QuartzCore"
         "-framework Foundation"
-        "-framework AppKit"
-        "-framework ApplicationServices"
-        "-framework IOKit"   # power source in the [host] line
-        # PS3_UPSCALE=metalfx (macOS 13+); weak, so older systems still start.
-        "-weak_framework MetalFX"
     )
+    if(IOS)
+        target_link_libraries(ps3recomp_runtime PUBLIC
+            "-framework UIKit"
+            "-framework AVFAudio"
+        )
+    else()
+        target_link_libraries(ps3recomp_runtime PUBLIC
+            "-framework AppKit"
+            "-framework ApplicationServices"
+            "-framework IOKit"   # power source in the [host] line
+            # PS3_UPSCALE=metalfx (macOS 13+); weak, so older systems still start.
+            "-weak_framework MetalFX"
+        )
+    endif()
     set_source_files_properties(
         "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_metal_backend.m"
         PROPERTIES COMPILE_OPTIONS "-fobjc-arc")

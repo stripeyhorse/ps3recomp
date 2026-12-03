@@ -202,6 +202,10 @@ s32 cellPadClearBuf(u32 port_no);
 /* Internal: call once per frame to update pad state from host input */
 void cellPad_poll(void);
 
+/* iOS only: the app's on-screen controls, added to port 0's controller, if any. `buttons` are
+ * CELL_PAD_CTRL_* bits, the sticks 0..255 with 128 in the middle. Any thread. */
+void ps3_pad_set_touch(u32 buttons, u8 lx, u8 ly, u8 rx, u8 ry);
+
 #ifdef __cplusplus
 }
 #endif

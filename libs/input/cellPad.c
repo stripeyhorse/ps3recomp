@@ -12,6 +12,9 @@
  */
 
 #include <time.h>
+#if defined(__APPLE__)
+#  include <TargetConditionals.h>
+#endif
 #include "cellPad.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -317,6 +320,8 @@ static int pad_key_down(int key) { return (GetAsyncKeyState(key) & 0x8000) != 0;
 #define PADKEY_2 '2'
 #define PADKEY_RETURN VK_RETURN
 #define PADKEY_TAB VK_TAB
+#elif defined(__APPLE__) && TARGET_OS_IPHONE
+/* iOS: the app's on-screen controls take the keyboard's place (ps3_pad_set_touch, pad_poll_keyboard). */
 #elif defined(__APPLE__) && !defined(PS3RECOMP_PAD_KEYBOARD_SDL)
 /* macOS: virtual key codes (Carbon HIToolbox/Events.h kVK_*), polled with CGEventSourceKeyState,
  * which needs no event tap and no window. "Focused" is NSApplication.isActive of this process,
@@ -381,6 +386,37 @@ static int pad_key_down(int key)
 #define PADKEY_TAB SDL_SCANCODE_TAB
 #endif
 
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+static _Atomic uint64_t s_touch = 0x80808080ull << 16;   /* buttons, then lx, ly, rx, ry */
+static _Atomic unsigned long long s_touch_until[16];     /* when each button may be let go */
+#define TOUCH_MIN_MS 80                                  /* a quick tap still spans two 30 fps frames */
+
+void ps3_pad_set_touch(u32 buttons, u8 lx, u8 ly, u8 rx, u8 ry)
+{
+    const u32 pressed = buttons & ~(u32)(s_touch & 0xFFFFu);
+    for (int i = 0; i < 16; i++)
+        if (pressed >> i & 1u) s_touch_until[i] = pad_now_ms() + TOUCH_MIN_MS;
+    s_touch = (uint64_t)(buttons & 0xFFFFu) | (uint64_t)lx << 16 | (uint64_t)ly << 24 |
+              (uint64_t)rx << 32 | (uint64_t)ry << 40;
+}
+
+static void pad_poll_keyboard(void)
+{
+    /* On top of a connected controller, whose sticks count while the on-screen ones are centred. */
+    PadHostState* hs = &s_host_state[0];
+    uint64_t t = s_touch;
+    const unsigned long long now = pad_now_ms();
+    for (int i = 0; i < 16; i++)
+        if (now < s_touch_until[i]) t |= 1ull << i;
+    const int pad = hs->connected, left = ((t >> 16) & 0xFFFFu) != 0x8080u, right = ((t >> 32) & 0xFFFFu) != 0x8080u;
+    hs->buttons   = (u16)((pad ? hs->buttons : 0) | (u16)t);
+    hs->connected = 1;
+    if (!pad || left)  { hs->analog_lx = (u8)(t >> 16); hs->analog_ly = (u8)(t >> 24); }
+    if (!pad || right) { hs->analog_rx = (u8)(t >> 32); hs->analog_ry = (u8)(t >> 40); }
+    if (!pad || (t & CELL_PAD_CTRL_L2)) hs->trigger_l2 = (u8)((t & CELL_PAD_CTRL_L2) ? 255 : 0);
+    if (!pad || (t & CELL_PAD_CTRL_R2)) hs->trigger_r2 = (u8)((t & CELL_PAD_CTRL_R2) ? 255 : 0);
+}
+#else
 static void pad_poll_keyboard(void)
 {
     static int off = -1;
@@ -427,6 +463,7 @@ static void pad_poll_keyboard(void)
           printf("[cellPad] keyboard fallback active on port 0 (no controller)\n");
           fflush(stdout); } }
 }
+#endif
 
 /* ---------------------------------------------------------------------------
  * XInput backend
@@ -1082,7 +1119,11 @@ static void pad_poll_backend(void)
 #elif PAD_BACKEND_SDL2
     pad_poll_sdl2();
 #endif
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    pad_poll_keyboard();
+#else
     if (!s_host_state[0].connected) pad_poll_keyboard();
+#endif
     pad_track_assign();
     pad_unlock();
 }
